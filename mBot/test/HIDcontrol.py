@@ -3,7 +3,6 @@ from pathlib import Path
 import sys
 import time
 import msvcrt
-from concurrent.futures import ThreadPoolExecutor
 
 if os.name == "nt":
     _dll_directory = os.add_dll_directory(str(Path(__file__).resolve().parent))
@@ -17,6 +16,9 @@ PRODUCT_ID = 0xFFFF
 # The HID descriptor declares a 30-byte output report. The first byte is the
 # Makeblock frame length, not a HID repsort ID.
 REPORT_LENGTH = 30
+HID_WRITE_RETRIES = 2
+HID_WRITE_RETRY_DELAY = 0.1
+ALL_ROBOTS = "all"
 
 
 def build_report(left_speed, right_speed):
@@ -44,9 +46,35 @@ def build_report(left_speed, right_speed):
     return bytes([0x00] + frame)
 
 
-def send_command(device, left_speed, right_speed, debug=False):
+def is_pending_write_error(error):
+    error_text = str(error)
+    return (
+        "0x000003E5" in error_text
+        or "ERROR_IO_PENDING" in error_text
+    )
+
+
+def send_command(path, left_speed, right_speed, debug=False):
     report = build_report(left_speed, right_speed)
-    written = device.write(report)
+    for attempt in range(HID_WRITE_RETRIES):
+        device = None
+        try:
+            # Use one native HID handle for exactly one report. The bundled
+            # Windows hidapi can leave a persistent handle overlapped.
+            device = hid.Device(path=path)
+            device.nonblocking = False
+            written = device.write(report)
+            break
+        except hid.HIDException as error:
+            if (
+                not is_pending_write_error(error)
+                or attempt == HID_WRITE_RETRIES - 1
+            ):
+                raise
+            time.sleep(HID_WRITE_RETRY_DELAY)
+        finally:
+            if device is not None:
+                device.close()
     if written != len(report):
         raise IOError(
             f"Could not send the complete HID report: "
@@ -59,56 +87,89 @@ def send_command(device, left_speed, right_speed, debug=False):
         )
 
 
-def send_command_to_all(devices, left_speed, right_speed, debug=False):
-    # Each HID device has its own USB path, so the writes can happen in
-    # parallel instead of waiting for one bot before commanding the other.
-    # TO ADD IN THE FUTURE: Use a queue to send commands to each bot in a separate thread, so
-    # the main thread can continue to read keyboard input without waiting for the writes.
-    with ThreadPoolExecutor(max_workers=len(devices)) as executor:
-        futures = [
-            executor.submit(
-                send_command, device, left_speed, right_speed, debug
-            )
-            for device in devices
-        ]
-        for future in futures:
-            future.result()
+def send_command_to_all(paths, left_speed, right_speed, debug=False):
+    for robot_index, path in enumerate(paths, start=1):
+        try:
+            send_command(path, left_speed, right_speed, debug)
+        except (hid.HIDException, OSError, IOError) as error:
+            raise RuntimeError(
+                f"Could not command robot #{robot_index} "
+                f"through HID path {path!r}: {error}"
+            ) from error
 
 
-def stop_all(devices, debug=False):
-    send_command_to_all(devices, 0, 0, debug)
+def stop_all(paths, debug=False):
+    send_command_to_all(paths, 0, 0, debug)
+
+
+def _target_indexes(paths, target):
+    if target == ALL_ROBOTS:
+        return range(len(paths))
+    if isinstance(target, bool) or not isinstance(target, int):
+        raise ValueError(
+            f"target must be a robot number from 1 to {len(paths)} "
+            f"or {ALL_ROBOTS!r}"
+        )
+    if not 1 <= target <= len(paths):
+        raise ValueError(
+            f"robot number must be between 1 and {len(paths)}"
+        )
+    return (target - 1,)
+
+
+def move(paths, target, left_speed, right_speed, debug=False):
+    """Move one robot or all robots using independent wheel speeds."""
+    selected_paths = [paths[index] for index in _target_indexes(paths, target)]
+    for path in selected_paths:
+        try:
+            send_command(path, left_speed, right_speed, debug)
+        except (hid.HIDException, OSError, IOError) as error:
+            raise RuntimeError(
+                f"Could not command target {target!r}; "
+                f"robot path {path!r}: {error}"
+            ) from error
+
+
+def forward(paths, target=ALL_ROBOTS, speed=200, debug=False):
+    move(paths, target, speed, speed, debug)
+
+
+def backward(paths, target=ALL_ROBOTS, speed=200, debug=False):
+    move(paths, target, -speed, -speed, debug)
+
+
+def turn_left(paths, target=ALL_ROBOTS, speed=150, debug=False):
+    move(paths, target, -speed, speed, debug)
+
+
+def turn_right(paths, target=ALL_ROBOTS, speed=150, debug=False):
+    move(paths, target, speed, -speed, debug)
+
+
+def stop(paths, target=ALL_ROBOTS, debug=False):
+    move(paths, target, 0, 0, debug)
 
 
 def open_devices():
-    matching_devices = hid.enumerate(VENDOR_ID, PRODUCT_ID)
-    if len(matching_devices) != 2:
-        raise RuntimeError(
-            f"Expected exactly two mBot HID devices, found "
-            f"{len(matching_devices)}. Connect both bots and try again."
-        )
-
-    devices = []
-    try:
-        for matching_device in matching_devices:
-            devices.append(hid.Device(path=matching_device["path"]))
-    except (hid.HIDException, OSError):
-        for device in devices:
-            device.close()
-        raise
-
-    for device in devices:
-        device.nonblocking = False
-    return devices, matching_devices
+    matching_devices = sorted(
+        hid.enumerate(VENDOR_ID, PRODUCT_ID),
+        key=lambda device: str(device["path"]),
+    )
+    paths = [device["path"] for device in matching_devices]
+    return paths, matching_devices
 
 
 def main():
     debug = "--debug" in sys.argv
-    devices, matching_devices = open_devices()
+    paths, matching_devices = open_devices()
     time.sleep(2)
 
-    print(f"mBot HID controller started for {len(devices)} bots")
+    print(f"mBot HID controller started for {len(paths)} bots")
     for index, matching_device in enumerate(matching_devices):
-        print(f"mBot #{index}: {matching_device['path']}")
+        print(
+            f"mBot #{index}: path={matching_device['path']}, "
+            f"serial={matching_device.get('serial_number')!r}"
+        )
     print("Press Z/S/Q/D in this terminal; SPACE = stop, ESC = quit")
     if debug:
         print(
@@ -146,17 +207,14 @@ def main():
 
                 if debug:
                     print(f"selected command={command}", flush=True)
-                send_command_to_all(
-                    devices, command[0], command[1], debug
-                )
+                move(paths, ALL_ROBOTS, command[0], command[1], debug)
 
             time.sleep(0.05)
     finally:
         try:
-            stop_all(devices, debug)
-        finally:
-            for device in devices:
-                device.close()
+            stop(paths, ALL_ROBOTS, debug)
+        except (hid.HIDException, IOError, RuntimeError) as error:
+            print(f"Could not stop all mBots during shutdown: {error}")
 
 
 if __name__ == "__main__":

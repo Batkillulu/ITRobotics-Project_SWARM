@@ -7,6 +7,7 @@ class HIDCommunicationHandler():
 	HID_REPORT_LENGTH = 30
 	HID_REPORT_ID = 0x00
 	MAKEBLOCK_HEADER = [0x1D, 0xFF, 0x55]
+	HID_WRITE_RETRY_DELAY = 0.05
 
 	def __init__(self) -> None:
 		
@@ -46,15 +47,15 @@ class HIDCommunicationHandler():
 			
 	def openHIDConnection(self, path):
 		device = hid.Device(path=path)
-		# Writes must complete before the next report is sent on Windows.
 		device.nonblocking = False
 		return device
-		
+
 	def closeHIDConnection(self):
 		print("[INFO] Closing HID communication with each mBot:")
 		for i in range(0, len(self.mBots)):
 			print("-> mBot#%s : path=%s... " % (i, self.mBots_path[i]), end='')
-			self.mBots[i].close()
+			if self.mBots[i] is not None:
+				self.mBots[i].close()
 			print("Closed!")
 		self.mBots = []
 		
@@ -90,7 +91,28 @@ class HIDCommunicationHandler():
 			% (mBotIndex, self.mBots_path[mBotIndex])
 		)
 		
-		written = self.mBots[mBotIndex].write(byte_str)
+		if self.mBots[mBotIndex] is not None:
+			self.mBots[mBotIndex].close()
+			self.mBots[mBotIndex] = None
+
+		device = self.openHIDConnection(self.mBots_path[mBotIndex])
+		try:
+			try:
+				written = device.write(byte_str)
+			except hid.HIDException as error:
+				error_text = str(error)
+				is_pending = (
+					"0x000003E5" in error_text
+					or "ERROR_IO_PENDING" in error_text
+				)
+				if not is_pending:
+					raise
+				device.close()
+				time.sleep(self.HID_WRITE_RETRY_DELAY)
+				device = self.openHIDConnection(self.mBots_path[mBotIndex])
+				written = device.write(byte_str)
+		finally:
+			device.close()
 		if written != len(byte_str):
 			raise IOError(
 				"Could not send the complete command to mBot#%s: "
