@@ -1,0 +1,6 @@
+source;share/tankpkg/hook/pythonpath.ps1
+source;share/tankpkg/hook/pythonpath.dsv
+source;share/tankpkg/hook/pythonpath.sh
+source;share/tankpkg/hook/ament_prefix_path.ps1
+source;share/tankpkg/hook/ament_prefix_path.dsv
+source;share/tankpkg/hook/ament_prefix_path.sh
