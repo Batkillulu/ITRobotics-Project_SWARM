@@ -14,7 +14,7 @@ VENDOR_ID = 0x0416
 PRODUCT_ID = 0xFFFF
 
 # The HID descriptor declares a 30-byte output report. The first byte is the
-# Makeblock frame length, not a HID report ID.
+# Makeblock frame length, not a HID repsort ID.
 REPORT_LENGTH = 30
 
 

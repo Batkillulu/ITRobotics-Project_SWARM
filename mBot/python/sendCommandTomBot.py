@@ -1,63 +1,45 @@
 import sys, getopt
 import time
+from hid_loader import hid
 from HIDCommunicationHandler import HIDCommunicationHandler
 
 
 
 
 def main(argv):
-	# Connect with mBot1 and 2
+	# Connect with both USB HID dongles.
 	handler = HIDCommunicationHandler()
-		
-	#possible movements
-	#-> controlling each wheel speed separately
-	# dataLen cmdType leftWheelSpeedSign leftWheelSpeed rightWheelSpeedSign rightWheelSpeed
-		#forward 0x05, 0x00, 0x00, 0xff, 0x00, 0xff,
-		#backward 0x05, 0x00, 0x01, 0xff, 0x01, 0xff,
-		#stop 0x05, 0x00, 0x00, 0x00, 0x00, 0x00,
-		#turn left 0x05, 0x00, 0x01, 0xff, 0x00, 0xff,
-		#turn right 0x05, 0x00, 0x00, 0xff, 0x01, 0x0ff
-		
-	#-> controlling the robot angle
-	# dataLen cmdType angleSign angle
-	
-	# mBot1 goes forward
-	data = [0x05, 0x01, 0x00, 0xff, 0x00, 0xff]
-	handler.sendData(0, data)
-	
-	# mBot2 spins left 
-	data = [0x05, 0x01, 0x01, 0xff, 0x00, 0xff]
-	handler.sendData(1, data)
-	
-	time.sleep(1)
-	
-	# mBot1 goes backward
-	data = [0x05, 0x01, 0x01, 0xff, 0x01, 0xff]
-	handler.sendData(0, data)
-	
-	# mBot2 spins right
-	data = [0x05, 0x01, 0x00, 0xff, 0x01, 0xff]
-	handler.sendData(1, data)
-	
-	time.sleep(1)
-		
-	# mBot1 and 2 stop
-	data = [0x05, 0x01, 0x00, 0x00, 0x00, 0x00]
-	handler.sendData(0, data)
-	handler.sendData(1, data)
-	
-	# mBot1 spins to 45
-	data = [0x05, 0x00, 0x00, 0x2d]
-	handler.sendData(0, data)
-	
-	# mBot2 spins to -90
-	data = [0x05, 0x00, 0x01, 0x5a]
-	handler.sendData(1, data)
-	
-	time.sleep(3)
-	
-	# Disconnect with mBot1 and 2
-	handler.closeHIDConnection()
+	if handler.mBots_nb < 2:
+		handler.closeHIDConnection()
+		raise RuntimeError(
+			"This demo requires two connected mBots; found %s."
+			% handler.mBots_nb
+		)
+
+	# These are dongle indexes, not guaranteed physical robot numbers.
+	dongle0 = 0
+	dongle1 = 1
+	forward = [0x05, 0x02, 0x00, 0xff, 0x00, 0xff]
+	stop = [0x05, 0x02, 0x00, 0x00, 0x00, 0x00]
+
+	try:
+		for dongle in (dongle0, dongle1):
+			print(
+				"\nTesting dongle %s. The paired robot should move forward."
+				% dongle
+			)
+			handler.sendData(dongle, forward)
+			time.sleep(5)
+			handler.sendData(dongle, stop)
+			time.sleep(1)
+	finally:
+		# Stop both robots before closing the HID devices.
+		for dongle in (dongle0, dongle1):
+			try:
+				handler.sendData(dongle, stop)
+			except (hid.HIDException, OSError) as error:
+				print("Could not stop dongle %s: %s" % (dongle, error))
+		handler.closeHIDConnection()
 
 
 if __name__ == "__main__":
