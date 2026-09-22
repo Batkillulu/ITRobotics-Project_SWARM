@@ -3,6 +3,8 @@ import time
 from HIDCommunicationHandler import HIDCommunicationHandler
 
 
+
+
 def main(argv):
 	# Connect with mBot1 and 2
 	handler = HIDCommunicationHandler()
