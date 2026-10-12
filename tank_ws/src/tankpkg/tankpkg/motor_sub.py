@@ -26,23 +26,25 @@ class TankMotorController(Node):
             return
 
         if linear_x > 0:
-            speed = min(abs(0.5 + linear_x), 1.0)
+            speed = min(abs(linear_x), 1.0)
             self.rr.set_motors(speed, 0, speed, 0)
         elif linear_x < 0:
-            speed = min(abs(0.5 + linear_x), 1.0)
+            speed = min(abs(linear_x), 1.0)
             self.rr.set_motors(speed, 1, speed, 1)
         elif angular_z > 0:
             # Turn Left
-            speed = min(abs(0.5 + angular_z), 1.0)
+            speed = min(abs(angular_z), 1.0)
             self.rr.set_motors(speed, 0, speed, 1)
         elif angular_z < 0:
             # Turn Right
-            speed = min(abs(0.5 + angular_z), 1.0)
+            speed = min(abs(angular_z), 1.0)
             self.rr.set_motors(speed, 1, speed, 0)
 
     def destroy_node(self):
         self.rr.stop()
         super().destroy_node()
+
+
 
 def main(args=None):
     rclpy.init(args=args)
