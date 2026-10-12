@@ -18,19 +18,19 @@ def ssh_command(host, remote_script, allocate_terminal=True):
 
 
 def tank_startup_script(after_ready=""):
-	"""Start the remote ROS motor node, verify /cmd_vel, then run extra work."""
+	"""Launch the remote robot bringup, verify /cmd_vel, then run extra work."""
 	script = r"""
 set -Eeuo pipefail
 
 workspace="$HOME/ITRobotics-Project_SWARM/tank_ws"
-node_pid=""
+bringup_pid=""
 
 cleanup() {
 	status=$?
 	trap - EXIT INT TERM
-	if [[ -n "$node_pid" ]]; then
-		kill "$node_pid" 2>/dev/null || true
-		wait "$node_pid" 2>/dev/null || true
+	if [[ -n "$bringup_pid" ]]; then
+		kill "$bringup_pid" 2>/dev/null || true
+		wait "$bringup_pid" 2>/dev/null || true
 	fi
 	exit "$status"
 }
@@ -47,34 +47,17 @@ set +u
 source "$workspace/install/setup.bash"
 set -u
 
-if ! executables="$(ros2 pkg executables tankpkg)"; then
-	printf 'Could not find the ROS 2 package tankpkg in the sourced workspace.\n' >&2
-	exit 1
-fi
-
-if grep -Fxq 'tankpkg motor_pkg' <<< "$executables"; then
-	printf 'Starting motor controller with: ros2 run tankpkg motor_pkg\n'
-	ros2 run tankpkg motor_pkg &
-else
-	motor_script="$workspace/src/tankpkg/tankpkg/motor_sub.py"
-	if [[ ! -f "$motor_script" ]]; then
-		printf 'No installed motor_pkg executable and source script not found: %s\n' \
-			"$motor_script" >&2
-		printf 'Executables registered for tankpkg:\n%s\n' "$executables" >&2
-		exit 1
-	fi
-	printf 'No motor_pkg executable is installed; running %s directly.\n' \
-		"$motor_script"
-	python3 "$motor_script" &
-fi
-node_pid=$!
+cd "$workspace"
+printf 'Starting robot bringup with: ros2 launch tankpkg robot_bringup.launch.py\n'
+ros2 launch tankpkg robot_bringup.launch.py &
+bringup_pid=$!
 
 ready=false
 for ((attempt = 0; attempt < __STARTUP_TIMEOUT__; attempt++)); do
-	if ! kill -0 "$node_pid" 2>/dev/null; then
-		printf 'Motor controller exited before becoming ready.\n' >&2
-		wait "$node_pid" || node_status=$?
-		printf 'Motor controller exit status: %s\n' "${node_status:-unknown}" >&2
+	if ! kill -0 "$bringup_pid" 2>/dev/null; then
+		printf 'Robot bringup exited before becoming ready.\n' >&2
+		wait "$bringup_pid" || bringup_status=$?
+		printf 'Robot bringup exit status: %s\n' "${bringup_status:-unknown}" >&2
 		exit 1
 	fi
 	if ros2 node info /tank_motor_controller 2>/dev/null \
@@ -91,13 +74,13 @@ if [[ "$ready" != true ]]; then
 	exit 1
 fi
 
-printf 'Tank motor controller is listening on /cmd_vel.\n'
+printf 'Tank robot bringup is listening on /cmd_vel.\n'
 """
 	script = script.replace("__STARTUP_TIMEOUT__", str(STARTUP_TIMEOUT))
 	if after_ready:
 		script += "\n" + after_ready.rstrip() + "\n"
 	else:
-		script += '\nwait "$node_pid"\n'
+		script += '\nwait "$bringup_pid"\n'
 	return script
 
 

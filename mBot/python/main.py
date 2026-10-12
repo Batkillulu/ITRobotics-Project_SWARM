@@ -1,14 +1,14 @@
-"""Run a synchronized tank and mBot forward test with low-latency HID writes."""
+"""Run a straight-line mBot stop-and-return phase followed by tank movement."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import json
-import math
 import queue
+import random
 import shlex
 import subprocess
 import sys
 import threading
+import time
 
 from HIDCommunicationHandler import HIDCommunicationHandler
 from sendCommandTomBot import _motor_command
@@ -16,19 +16,23 @@ from sendCommandTomBot import _motor_command
 
 DEFAULT_HOST = "ubuntu@caterpillar.local"
 EXPECTED_MBOT_COUNT = 3
-MAX_MOTOR_SPEED = 250
 STARTUP_TIMEOUT = 30
 TANK_NODE_STARTUP_TIMEOUT = 30
-FORWARD_LINEAR_X = 1.0
-FORWARD_DURATION = 5.0
-STOP_REPEAT_COUNT = 3
-PUBLISH_PERIOD = 0.1
+MBOT_INITIAL_DRIVE_MIN_DURATION = 5.0
+MBOT_INITIAL_DRIVE_MAX_DURATION = 10.0
+MBOT_CONTINUE_MIN_DURATION = 5.0
+MBOT_CONTINUE_MAX_DURATION = 10.0
+MBOT_FORWARD_SPEED = 150
+COMMAND_SETTLE_TIME = 0.5
+TANK_MOVE_DURATION = 2.0
+TANK_MOVE_LINEAR_X = 0.5
+COMMAND_POLL_PERIOD = 0.05
 PROTOCOL_PREFIX = "__MBOT_RELAY__"
-MBOT_COUNT = 3
 
 
-REMOTE_SUBSCRIBER = r"""
+REMOTE_SEQUENCE = r"""
 import json
+import random
 import rclpy
 import time
 from geometry_msgs.msg import Twist
@@ -37,35 +41,64 @@ from rclpy.node import Node
 class CmdVelRelay(Node):
     def __init__(self):
         super().__init__('mbot_cmd_vel_relay')
-        self.forwarding = False
         self.publisher = self.create_publisher(Twist, '/cmd_vel', 10)
-        self.subscription = self.create_subscription(
-            Twist, '/cmd_vel', self.on_cmd_vel, 10
+        self.stage = 0
+        self.stage_started_at = None
+        self.initial_drive_duration = random.uniform(
+            __MBOT_INITIAL_DRIVE_MIN_DURATION__,
+            __MBOT_INITIAL_DRIVE_MAX_DURATION__,
         )
-        self.started_at = None
-        self.stop_messages_sent = 0
+        self.continue_duration = random.uniform(
+            __MBOT_CONTINUE_MIN_DURATION__, __MBOT_CONTINUE_MAX_DURATION__
+        )
 
-    def on_cmd_vel(self, message):
-        if not self.forwarding:
-            return
-        print('__MBOT_RELAY__' + json.dumps({
-            'linear_x': message.linear.x,
-            'angular_z': message.angular.z,
-        }), flush=True)
-
-    def publish_forward_burst(self):
+    def publish_command(self, linear_x):
         message = Twist()
-        if time.monotonic() - self.started_at < __FORWARD_DURATION__:
-            message.linear.x = __FORWARD_LINEAR_X__
-            self.publisher.publish(message)
-            return
-
+        message.linear.x = linear_x
         self.publisher.publish(message)
-        self.stop_messages_sent += 1
-        if self.stop_messages_sent >= __STOP_REPEAT_COUNT__:
-            self.burst_timer.cancel()
+
+    def advance_sequence(self):
+        now = time.monotonic()
+        if (
+            self.stage == 0
+            and now - self.stage_started_at >= self.initial_drive_duration
+        ):
+            print('__MBOT_RELAY__' + json.dumps({
+                'stop_mbots': True,
+                'initial_drive_duration': self.initial_drive_duration,
+                'continue_duration': self.continue_duration,
+            }), flush=True)
+            self.publish_command(0.0)
+            self.stage = 1
+            self.stage_started_at = now
+        elif self.stage == 1 and now - self.stage_started_at >= self.continue_duration:
+            print('__MBOT_RELAY__' + json.dumps({
+                'return_mbot': True,
+                'continue_duration': self.continue_duration,
+            }), flush=True)
+            self.stage = 2
+            self.stage_started_at = now
+        elif self.stage == 2 and now - self.stage_started_at >= self.continue_duration:
+            print('__MBOT_RELAY__' + json.dumps({'mbots_stopped': True}), flush=True)
+            self.stage = 3
+            self.stage_started_at = now
+        elif self.stage == 3 and now - self.stage_started_at >= __COMMAND_SETTLE_TIME__:
+            print('__MBOT_RELAY__' + json.dumps({'tank_moving': True}), flush=True)
+            self.publish_command(__TANK_MOVE_LINEAR_X__)
+            self.stage = 4
+            self.stage_started_at = now
+        elif self.stage == 4 and now - self.stage_started_at >= __TANK_MOVE_DURATION__:
+            self.publish_command(0.0)
+            self.stage = 5
+            self.stage_started_at = now
+        elif self.stage == 5 and now - self.stage_started_at >= __COMMAND_SETTLE_TIME__:
             print('__MBOT_RELAY__' + json.dumps({'done': True}), flush=True)
+            self.timer.cancel()
             rclpy.shutdown()
+
+    def start_sequence(self):
+        self.stage_started_at = time.monotonic()
+        self.timer = self.create_timer(0.05, self.advance_sequence)
 
 rclpy.init()
 node = CmdVelRelay()
@@ -84,12 +117,14 @@ else:
         'tank_motor_controller did not subscribe to /cmd_vel within '
         '__TANK_NODE_STARTUP_TIMEOUT__ seconds'
     )
-print('__MBOT_RELAY__' + json.dumps({'ready': True}), flush=True)
-node.forwarding = True
-node.started_at = time.monotonic()
-node.burst_timer = node.create_timer(
-    __PUBLISH_PERIOD__, node.publish_forward_burst
-)
+node.publish_command(0.0)
+time.sleep(__COMMAND_SETTLE_TIME__)
+print('__MBOT_RELAY__' + json.dumps({
+    'ready': True,
+    'initial_drive_duration': node.initial_drive_duration,
+    'continue_duration': node.continue_duration,
+}), flush=True)
+node.start_sequence()
 try:
     rclpy.spin(node)
 finally:
@@ -100,19 +135,19 @@ finally:
 
 
 def _tank_startup_script(after_ready=""):
-	"""Start the remote ROS motor node, verify /cmd_vel, then run extra work."""
+	"""Launch the remote robot bringup, verify /cmd_vel, then run extra work."""
 	script = r"""
 set -Eeuo pipefail
 
 workspace="$HOME/ITRobotics-Project_SWARM/tank_ws"
-node_pid=""
+bringup_pid=""
 
 cleanup() {
-	status=$?
+	status=$?	
 	trap - EXIT INT TERM
-	if [[ -n "$node_pid" ]]; then
-		kill "$node_pid" 2>/dev/null || true
-		wait "$node_pid" 2>/dev/null || true
+	if [[ -n "$bringup_pid" ]]; then
+		kill "$bringup_pid" 2>/dev/null || true
+		wait "$bringup_pid" 2>/dev/null || true
 	fi
 	exit "$status"
 }
@@ -129,34 +164,17 @@ set +u
 source "$workspace/install/setup.bash"
 set -u
 
-if ! executables="$(ros2 pkg executables tankpkg)"; then
-	printf 'Could not find the ROS 2 package tankpkg in the sourced workspace.\n' >&2
-	exit 1
-fi
-
-if grep -Fxq 'tankpkg motor_pkg' <<< "$executables"; then
-	printf 'Starting motor controller with: ros2 run tankpkg motor_pkg\n'
-	ros2 run tankpkg motor_pkg &
-else
-	motor_script="$workspace/src/tankpkg/tankpkg/motor_sub.py"
-	if [[ ! -f "$motor_script" ]]; then
-		printf 'No installed motor_pkg executable and source script not found: %s\n' \
-			"$motor_script" >&2
-		printf 'Executables registered for tankpkg:\n%s\n' "$executables" >&2
-		exit 1
-	fi
-	printf 'No motor_pkg executable is installed; running %s directly.\n' \
-		"$motor_script"
-	python3 "$motor_script" &
-fi
-node_pid=$!
+cd "$workspace"
+printf 'Starting robot bringup with: ros2 launch tankpkg robot_bringup.launch.py\n'
+ros2 launch tankpkg robot_bringup.launch.py &
+bringup_pid=$!
 
 ready=false
 for ((attempt = 0; attempt < __STARTUP_TIMEOUT__; attempt++)); do
-	if ! kill -0 "$node_pid" 2>/dev/null; then
-		printf 'Motor controller exited before becoming ready.\n' >&2
-		wait "$node_pid" || node_status=$?
-		printf 'Motor controller exit status: %s\n' "${node_status:-unknown}" >&2
+	if ! kill -0 "$bringup_pid" 2>/dev/null; then
+		printf 'Robot bringup exited before becoming ready.\n' >&2
+		wait "$bringup_pid" || bringup_status=$?
+		printf 'Robot bringup exit status: %s\n' "${bringup_status:-unknown}" >&2
 		exit 1
 	fi
 	if ros2 node info /tank_motor_controller 2>/dev/null \
@@ -173,13 +191,13 @@ if [[ "$ready" != true ]]; then
 	exit 1
 fi
 
-printf 'Tank motor controller is listening on /cmd_vel.\n'
+printf 'Tank robot bringup is listening on /cmd_vel.\n'
 """
 	script = script.replace("__STARTUP_TIMEOUT__", str(STARTUP_TIMEOUT))
 	if after_ready:
 		script += "\n" + after_ready.rstrip() + "\n"
 	else:
-		script += '\nwait "$node_pid"\n'
+		script += '\nwait "$bringup_pid"\n'
 	return script
 
 
@@ -193,152 +211,68 @@ def _ssh_command(host, remote_script):
 	]
 
 
-def motor_speeds(linear_x, angular_z, max_speed=MAX_MOTOR_SPEED):
-	"""Mirror the tank node's direction rules, capped to a safe motor speed."""
-	if max_speed < 0:
-		raise ValueError("max_speed cannot be negative")
-	if not math.isfinite(linear_x) or not math.isfinite(angular_z):
-		raise ValueError("cmd_vel values must be finite numbers")
-
-	if linear_x == 0.0 and angular_z == 0.0:
-		return 0, 0
-	if linear_x > 0.0:
-		speed = min(abs(0.5 + linear_x), 1.0)
-		left, right = speed, speed
-	elif linear_x < 0.0:
-		speed = min(abs(0.5 + linear_x), 1.0)
-		left, right = -speed, -speed
-	elif angular_z > 0.0:
-		speed = min(abs(0.5 + angular_z), 1.0)
-		left, right = speed, -speed
-	else:
-		speed = min(abs(0.5 + angular_z), 1.0)
-		left, right = -speed, speed
-
-	return round(left * max_speed), round(right * max_speed)
-
-
 def _remote_command(host):
-	"""Connect over SSH, start the tank node, and stream /cmd_vel."""
-	remote_subscriber = REMOTE_SUBSCRIBER
+	"""Connect over SSH, start the tank node, and run the timed motion sequence."""
+	remote_sequence = REMOTE_SEQUENCE
 	for placeholder, value in (
 		("__TANK_NODE_STARTUP_TIMEOUT__", TANK_NODE_STARTUP_TIMEOUT),
-		("__FORWARD_LINEAR_X__", FORWARD_LINEAR_X),
-		("__FORWARD_DURATION__", FORWARD_DURATION),
-		("__STOP_REPEAT_COUNT__", STOP_REPEAT_COUNT),
-		("__PUBLISH_PERIOD__", PUBLISH_PERIOD),
+		("__MBOT_INITIAL_DRIVE_MIN_DURATION__", MBOT_INITIAL_DRIVE_MIN_DURATION),
+		("__MBOT_INITIAL_DRIVE_MAX_DURATION__", MBOT_INITIAL_DRIVE_MAX_DURATION),
+		("__MBOT_CONTINUE_MIN_DURATION__", MBOT_CONTINUE_MIN_DURATION),
+		("__MBOT_CONTINUE_MAX_DURATION__", MBOT_CONTINUE_MAX_DURATION),
+		("__COMMAND_SETTLE_TIME__", COMMAND_SETTLE_TIME),
+		("__TANK_MOVE_DURATION__", TANK_MOVE_DURATION),
+		("__TANK_MOVE_LINEAR_X__", TANK_MOVE_LINEAR_X),
 	):
-		remote_subscriber = remote_subscriber.replace(placeholder, str(value))
+		remote_sequence = remote_sequence.replace(placeholder, str(value))
 	subscriber = (
-		"python3 -u -c " + shlex.quote(remote_subscriber)
+		"python3 -u -c " + shlex.quote(remote_sequence)
 	)
 	remote_script = _tank_startup_script(after_ready=subscriber)
 	return _ssh_command(host, remote_script)
 
 
-class LatestCommandSender:
-	"""Send one latest-value motor command to all robots concurrently."""
-
-	def __init__(self, handler):
-		self.handler = handler
-		self.commands = queue.Queue(maxsize=1)
-		self.errors = []
-		self.error_lock = threading.Lock()
-		self.executor = ThreadPoolExecutor(max_workers=MBOT_COUNT)
-		self.worker = threading.Thread(
-			target=self._run,
-			name="mbot-command-sender",
-			daemon=True,
-		)
-		self.closed = False
-		self.worker.start()
-
-	def _raise_error(self):
-		with self.error_lock:
-			if self.errors:
-				raise RuntimeError("Could not send motor command to all mBots.") \
-					from self.errors[0]
-
-	def _send_all(self, left_speed, right_speed):
-		payload = _motor_command(left_speed, right_speed)
-		futures = [
-			self.executor.submit(self.handler.sendData, robot, payload)
-			for robot in range(self.handler.mBots_nb)
-		]
-		first_error = None
-		for future in futures:
-			try:
-				future.result()
-			except Exception as error:
-				if first_error is None:
-					first_error = error
-		if first_error is not None:
-			raise first_error
-
-	def _run(self):
-		while True:
-			command = self.commands.get()
-			try:
-				if command is None:
-					return
-				self._send_all(*command)
-			except Exception as error:
-				with self.error_lock:
-					self.errors.append(error)
-			finally:
-				self.commands.task_done()
-
-	def submit(self, left_speed, right_speed):
-		if self.closed:
-			raise RuntimeError("Motor command sender is already closed.")
-		self._raise_error()
-		command = (left_speed, right_speed)
+def _send_to_all(handler, left_speed, right_speed):
+	payload = _motor_command(left_speed, right_speed)
+	first_error = None
+	for robot in range(handler.mBots_nb):
 		try:
-			self.commands.put_nowait(command)
-		except queue.Full:
-			try:
-				self.commands.get_nowait()
-			except queue.Empty:
-				pass
-			else:
-				self.commands.task_done()
-			self.commands.put_nowait(command)
+			handler.sendData(robot, payload)
+		except Exception as error:
+			if first_error is None:
+				first_error = error
+	if first_error is not None:
+		raise RuntimeError("Could not send motor command to all mBots.") \
+			from first_error
 
-	def wait_until_idle(self):
-		self.commands.join()
-		self._raise_error()
 
-	def close(self):
-		if self.closed:
-			self._raise_error()
-			return
-
-		self.closed = True
+def _send_mbot_states(handler, moving_robot=None, left_speed=0, right_speed=0):
+	"""Move one selected robot at the requested speed and stop all the others."""
+	first_error = None
+	for robot in range(handler.mBots_nb):
+		speeds = (left_speed, right_speed) if robot == moving_robot else (0, 0)
 		try:
-			while True:
-				self.commands.get_nowait()
-				self.commands.task_done()
-		except queue.Empty:
-			pass
-		self.commands.put((0, 0))
-		self.commands.put(None)
-		self.worker.join()
-		self.executor.shutdown(wait=True)
-		self._raise_error()
+			handler.sendData(robot, _motor_command(*speeds))
+		except Exception as error:
+			if first_error is None:
+				first_error = error
+	if first_error is not None:
+		raise RuntimeError("Could not update the mBot motor states.") from first_error
 
 
-def _stop_and_close(handler, sender):
-	"""Stop all mBots through the sender and close every HID connection."""
+def _read_remote_output(stream, output_queue):
 	try:
-		sender.close()
+		for line in stream:
+			output_queue.put(line)
 	finally:
-		handler.closeHIDConnection()
+		output_queue.put(None)
 
 
 def main(argv=None):
 	parser = argparse.ArgumentParser(
 		description=(
-			"Run the tank's forward test and relay its /cmd_vel to three mBots."
+			"Drive three mBots straight, have one randomly continue and return, "
+			"then move and stop the tank."
 		)
 	)
 	parser.add_argument(
@@ -358,11 +292,9 @@ def main(argv=None):
 			% (EXPECTED_MBOT_COUNT, count)
 		)
 
-	sender = LatestCommandSender(handler)
 	process = None
 	try:
-		sender.submit(0, 0)
-		sender.wait_until_idle()
+		_send_to_all(handler, 0, 0)
 		process = subprocess.Popen(
 			_remote_command(args.host),
 			stdin=None,
@@ -372,42 +304,142 @@ def main(argv=None):
 			encoding="utf-8",
 			bufsize=1,
 		)
+		output_queue = queue.Queue()
+		reader = threading.Thread(
+			target=_read_remote_output,
+			args=(process.stdout, output_queue),
+			name="tank-command-reader",
+			daemon=True,
+		)
+		reader.start()
 		print(
-			"Connected to %s. Waiting for tank /cmd_vel commands; "
-			"press Ctrl+C to stop." % args.host
+			"Connected to %s. All mBots drive straight for a random %.0f-%.0f "
+			"seconds. One continues for %.0f-%.0f seconds, then reverses for "
+			"the same duration. The tank then moves at %.0f%% for %.1f seconds."
+			% (
+				args.host,
+				MBOT_INITIAL_DRIVE_MIN_DURATION,
+				MBOT_INITIAL_DRIVE_MAX_DURATION,
+				MBOT_CONTINUE_MIN_DURATION,
+				MBOT_CONTINUE_MAX_DURATION,
+				TANK_MOVE_LINEAR_X * 100,
+				TANK_MOVE_DURATION,
+			)
 		)
 
 		ready = False
-		for line in process.stdout:
-			line = line.rstrip()
-			if not line.startswith(PROTOCOL_PREFIX):
-				print("[remote] %s" % line)
-				continue
+		initial_drive_active = False
+		tank_moved = False
+		sequence_done = False
+		initial_drive_duration = None
+		continue_duration = None
+		continuing_robot = None
+		stream_closed = False
+		while not stream_closed:
 			try:
-				message = json.loads(line[len(PROTOCOL_PREFIX):])
-			except json.JSONDecodeError as error:
-				raise RuntimeError(
-					"Invalid command data from the remote ROS subscriber: %s"
-					% line
-				) from error
+				line = output_queue.get(timeout=COMMAND_POLL_PERIOD)
+			except queue.Empty:
+				line = ""
+			if line is None:
+				stream_closed = True
+			elif line:
+				line = line.rstrip()
+				if not line.startswith(PROTOCOL_PREFIX):
+					print("[remote] %s" % line)
+				else:
+					try:
+						message = json.loads(line[len(PROTOCOL_PREFIX):])
+					except json.JSONDecodeError as error:
+						raise RuntimeError(
+							"Invalid command data from the remote ROS subscriber: %s"
+							% line
+						) from error
 
-			if message.get("ready") is True:
-				ready = True
-				print("Remote /cmd_vel subscriber is ready.")
-				continue
-			if message.get("done") is True:
-				print("Forward burst complete; stop commands sent.")
-				break
-			if not ready:
-				raise RuntimeError(
-					"Remote ROS subscriber sent a command before its ready signal."
-				)
-
-			left, right = motor_speeds(
-				float(message["linear_x"]),
-				float(message["angular_z"]),
-			)
-			sender.submit(left, right)
+					if message.get("ready") is True:
+						ready = True
+						initial_drive_active = True
+						initial_drive_duration = message.get("initial_drive_duration")
+						continue_duration = message.get("continue_duration")
+						if (
+							not isinstance(initial_drive_duration, (int, float))
+							or isinstance(initial_drive_duration, bool)
+							or not MBOT_INITIAL_DRIVE_MIN_DURATION
+							<= initial_drive_duration
+							<= MBOT_INITIAL_DRIVE_MAX_DURATION
+							or not isinstance(continue_duration, (int, float))
+							or isinstance(continue_duration, bool)
+							or not MBOT_CONTINUE_MIN_DURATION
+							<= continue_duration
+							<= MBOT_CONTINUE_MAX_DURATION
+						):
+							raise RuntimeError("Remote sequence reported invalid timing.")
+						continuing_robot = random.randrange(handler.mBots_nb)
+						_send_to_all(
+							handler, MBOT_FORWARD_SPEED, MBOT_FORWARD_SPEED
+						)
+						print(
+							"All mBots started driving straight; in %.1f seconds "
+							"mBot#%s will be the only one moving."
+							% (initial_drive_duration, continuing_robot + 1)
+						)
+					elif not ready:
+						raise RuntimeError(
+							"Remote sequence sent an event before its ready signal."
+						)
+					elif message.get("stop_mbots") is True:
+						if initial_drive_active:
+							initial_drive_active = False
+							event_duration = message.get("initial_drive_duration")
+							event_continue_duration = message.get("continue_duration")
+							if (
+								event_duration != initial_drive_duration
+								or event_continue_duration != continue_duration
+							):
+								raise RuntimeError(
+									"Remote stop event timing did not match startup."
+								)
+							_send_mbot_states(
+								handler,
+								continuing_robot,
+								MBOT_FORWARD_SPEED,
+								MBOT_FORWARD_SPEED,
+							)
+							print(
+								"After %.1f seconds, mBot#%s continues straight "
+								"for %.1f seconds; other mBots stopped."
+								% (
+									event_duration,
+									continuing_robot + 1,
+									event_continue_duration,
+								)
+							)
+					elif message.get("return_mbot") is True:
+						if continuing_robot is None:
+							raise RuntimeError("No mBot was selected to return.")
+						_send_mbot_states(
+							handler,
+							continuing_robot,
+							-MBOT_FORWARD_SPEED,
+							-MBOT_FORWARD_SPEED,
+						)
+						print(
+							"mBot#%s is reversing toward its starting point."
+							% (continuing_robot + 1)
+						)
+					elif message.get("mbots_stopped") is True:
+						_send_to_all(handler, 0, 0)
+						print("All mBots stopped; tank movement will begin shortly.")
+					elif message.get("tank_moving") is True:
+						_send_to_all(handler, 0, 0)
+						tank_moved = True
+						print("mBots remain stopped while the tank moves.")
+					elif message.get("done") is True:
+						sequence_done = True
+						print("Tank stop command sent; sequence complete.")
+					else:
+						raise RuntimeError(
+							"Remote ROS sequence sent an unknown event: %s" % message
+						)
 
 		return_code = process.wait()
 		if return_code != 0:
@@ -420,13 +452,17 @@ def main(argv=None):
 			)
 		if not ready:
 			raise RuntimeError("Remote ROS subscriber exited before becoming ready.")
+		if not sequence_done:
+			raise RuntimeError("Remote ROS sequence exited before completion.")
+		if not tank_moved:
+			raise RuntimeError("Remote ROS sequence ended before the tank moved.")
 		return 0
 	except KeyboardInterrupt:
 		print("\nStopping mBots and closing the SSH subscriber.")
 		return 130
 	finally:
 		try:
-			if process is not None and process.poll() is None:
+			if process is not None and process.poll()	 is None:
 				process.terminate()
 				try:
 					process.wait(timeout=5)
@@ -434,7 +470,10 @@ def main(argv=None):
 					process.kill()
 					process.wait()
 		finally:
-			_stop_and_close(handler, sender)
+			try:
+				_send_to_all(handler, 0, 0)
+			finally:
+				handler.closeHIDConnection()
 
 
 if __name__ == "__main__":
