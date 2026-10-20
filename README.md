@@ -3,16 +3,26 @@ MAY THE SWARM BEFALL UPON US
 
 ## SSH connection
 
-`mBot/python/sshConnect.py` connects to `ubuntu@caterpillar.local`, sources
-`~/ITRobotics-Project_SWARM/tank_ws/install/setup.bash`, and starts the robot
-bringup with `ros2 launch tankpkg robot_bringup.launch.py` for movement and
-lidar. It waits up to 30 seconds for `/tank_motor_controller` to subscribe to
-`/cmd_vel`. It sends no movement test commands. The remote workspace must
-already be built. The equivalent commands on the tank are:
+`mBot/python/sshConnect.py` connects to `ubuntu@caterpillar.local`, enters
+`~/ITRobotics-Project_SWARM/tank_ws`, sources the ROS 2 underlay and
+`tank_ws/install/local_setup.bash`, then runs
+`ros2 launch tankpkg robot_bringup.launch.py`. It does not build or install
+packages. The helper uses an existing `ros2` on `PATH`, the `ROS_DISTRO`
+underlay, or the only
+`/opt/ros/*/setup.bash` it finds. If
+there are multiple ROS installations, select the correct one with
+`--ros-setup /opt/ros/<distro>/setup.bash`.
+It waits up to 60 seconds for `/tank_motor_controller` to subscribe to
+`/cmd_vel`. On success it reports all discovered ROS nodes and their
+connections, the topic/type list, and the detailed `/cmd_vel` endpoint. It
+sends no movement test commands. The remote workspace must already be built.
+The equivalent commands on the tank are:
 
 ```bash
 cd ~/ITRobotics-Project_SWARM/tank_ws
-source install/setup.bash
+# Replace humble with the ROS 2 distro installed on the tank.
+source /opt/ros/humble/setup.bash
+source install/local_setup.bash
 ros2 launch tankpkg robot_bringup.launch.py
 ```
 
@@ -24,7 +34,26 @@ python mBot\python\sshConnect.py
 
 You can optionally pass a different SSH host or `user@host`. OpenSSH prompts
 for the account password when needed; do not store passwords in the script.
-The SSH connection remains open while the remote motor controller is running.
+The SSH connection remains open while the robot bringup is running. Press
+Ctrl+C to stop the bringup and close the connection. If startup checks fail,
+the helper prints the ROS nodes and topic diagnostics it could collect.
+
+## Start robot bringup over SSH
+
+Use `sshCheck.py` to connect to the Pi and run the launch file:
+
+```powershell
+python mBot\python\sshCheck.py
+```
+
+It sources the Humble underlay and the tank workspace setup, then runs
+`ros2 launch tankpkg robot_bringup.launch.py`. OpenSSH prompts for the account
+password; credentials are not stored in the script. Pass a different host if
+needed:
+
+```powershell
+python mBot\python\sshCheck.py ubuntu@caterpillar.local
+```
 
 ## Straight-line mBot stop-and-return followed by tank movement
 

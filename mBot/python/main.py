@@ -38,6 +38,7 @@ import time
 from geometry_msgs.msg import Twist
 from rclpy.node import Node
 
+
 class CmdVelRelay(Node):
     def __init__(self):
         super().__init__('mbot_cmd_vel_relay')
@@ -106,15 +107,16 @@ for _ in range(__TANK_NODE_STARTUP_TIMEOUT__):
     subscriptions = node.get_subscriber_names_and_types_by_node(
         'tank_motor_controller', '/'
     )
-    if any(
+    motor_ready = any(
         topic == '/cmd_vel' and 'geometry_msgs/msg/Twist' in types
         for topic, types in subscriptions
-    ):
+    )
+    if motor_ready:
         break
-    time.sleep(1)
+    rclpy.spin_once(node, timeout_sec=1.0)
 else:
     raise RuntimeError(
-        'tank_motor_controller did not subscribe to /cmd_vel within '
+        'Robot bringup did not provide a /cmd_vel motor subscriber within '
         '__TANK_NODE_STARTUP_TIMEOUT__ seconds'
     )
 node.publish_command(0.0)
@@ -419,7 +421,7 @@ def main(argv=None):
 						_send_mbot_states(
 							handler,
 							continuing_robot,
-							-MBOT_FORWARD_SPEED,
+							-MBOT_FORWARD_SPEED, 
 							-MBOT_FORWARD_SPEED,
 						)
 						print(
