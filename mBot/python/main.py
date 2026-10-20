@@ -29,6 +29,8 @@ TANK_MOVE_LINEAR_X = 0.5
 COMMAND_POLL_PERIOD = 0.05
 PROTOCOL_PREFIX = "__MBOT_RELAY__"
 
+MBOT_COUNT = -1
+
 
 REMOTE_SEQUENCE = r"""
 import json
@@ -464,7 +466,7 @@ def main(argv=None):
 		return 130
 	finally:
 		try:
-			if process is not None and process.poll()	 is None:
+			if process is not None and process.poll() is None:
 				process.terminate()
 				try:
 					process.wait(timeout=5)
