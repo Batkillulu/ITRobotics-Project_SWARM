@@ -88,21 +88,21 @@ def _dance_robot(handler, robot, first_move, second_move, duration, pause, speed
 
 
 def symmetric_dance(handler, duration=1.0, pause=0.2, speed=150):
-	"""Run the three robot sequences concurrently.
-
-	Robot 1 turns left then right, robot 2 moves forward then backward,
-	and robot 3 turns right then left.
-	"""
+	"""Run a movement sequence concurrently for every connected mBot."""
 	if duration <= 0:
 		raise ValueError("duration must be greater than zero")
 	if pause < 0:
 		raise ValueError("pause cannot be negative")
 
-	sequence = (
-		(1, turn_left, turn_right),
-		(2, forward, backward),
-		(3, turn_right, turn_left),
+	patterns = (
+		(turn_left, turn_right),
+		(forward, backward),
+		(turn_right, turn_left),
 	)
+	sequence = [
+		(robot + 1, *patterns[robot % len(patterns)])
+		for robot in range(handler.mBots_nb)
+	]
 	with ThreadPoolExecutor(max_workers=len(sequence)) as executor:
 		# Each worker owns one robot sequence; commands remain ordered per robot.
 		futures = [
@@ -121,19 +121,17 @@ def symmetric_dance(handler, duration=1.0, pause=0.2, speed=150):
 		for future in futures:
 			future.result()
 
-# 1 = first detected HID dongle
-# 2 = second detected HID dongle
-# 3 = third detected HID dongle
-# "all" = all detected dongles
+# Numbered targets refer to detected HID dongle order.
+# "all" targets all detected dongles.
 
 
 def main(argv):
-	# Connect with both USB HID dongles.
+	# Connect with all five USB HID dongles.
 	handler = HIDCommunicationHandler()
 	if handler.mBots_nb < 3:
 		handler.closeHIDConnection()
 		raise RuntimeError(
-			"This dance requires three connected mBots; found %s."
+			"This dance requires five connected mBots; found %s."
 			% handler.mBots_nb
 		)
 

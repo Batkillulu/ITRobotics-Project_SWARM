@@ -119,15 +119,29 @@ def _target_indexes(paths, target):
 
 def move(paths, target, left_speed, right_speed, debug=False):
     """Move one robot or all robots using independent wheel speeds."""
-    selected_paths = [paths[index] for index in _target_indexes(paths, target)]
-    for path in selected_paths:
+    selected_indexes = _target_indexes(paths, target)
+    failures = []
+    for index in selected_indexes:
+        path = paths[index]
         try:
             send_command(path, left_speed, right_speed, debug)
+            if debug:
+                print(
+                    f"mBot #{index + 1}: HID report written to {path!r}",
+                    flush=True,
+                )
         except (hid.HIDException, OSError, IOError) as error:
-            raise RuntimeError(
-                f"Could not command target {target!r}; "
-                f"robot path {path!r}: {error}"
-            ) from error
+            failures.append((index + 1, path, error))
+    if failures:
+        details = "; ".join(
+            f"mBot #{index} at HID path {path!r}: {error}"
+            for index, path, error in failures
+        )
+        raise RuntimeError(
+            f"Command {target!r} ({left_speed}, {right_speed}) failed for "
+            f"{len(failures)} of {len(selected_indexes)} selected mBots; "
+            f"all selected dongles were attempted. {details}"
+        ) from failures[0][2]
 
 
 def forward(paths, target=ALL_ROBOTS, speed=200, debug=False):
@@ -162,15 +176,23 @@ def open_devices():
 def main():
     debug = "--debug" in sys.argv
     paths, matching_devices = open_devices()
+    if not paths:
+        raise RuntimeError(
+            f"No mBot HID devices found (VID={VENDOR_ID:04X}, "
+            f"PID={PRODUCT_ID:04X})."
+        )
     time.sleep(2)
 
     print(f"mBot HID controller started for {len(paths)} bots")
     for index, matching_device in enumerate(matching_devices):
         print(
-            f"mBot #{index}: path={matching_device['path']}, "
+            f"mBot #{index + 1}: path={matching_device['path']}, "
             f"serial={matching_device.get('serial_number')!r}"
         )
-    print("Press Z/S/Q/D in this terminal; SPACE = stop, ESC = quit")
+    print(
+        "Z/S/Q/D = move all; 1-5 = select one mBot; "
+        "SPACE = stop all; ESC = quit"
+    )
     if debug:
         print(
             f"HID output report length: {REPORT_LENGTH} bytes "
@@ -185,29 +207,43 @@ def main():
                 key = msvcrt.getwch().lower()
                 if debug:
                     print(f"key={key!r}", flush=True)
+                target = ALL_ROBOTS
                 if key == "z":
                     command = (200, 200)
-                    print(f"selected command={command}", flush=True)
                 elif key == "s":
                     command = (-200, -200)
-                    print(f"selected command={command}", flush=True)
                 elif key == "q":
                     command = (-150, 150)
-                    print(f"selected command={command}", flush=True)
                 elif key == "d":
                     command = (150, -150)
-                    print(f"selected command={command}", flush=True)
                 elif key == " ":
                     command = (0, 0)
-                    print(f"selected command={command}", flush=True)
+                elif key in "12345":
+                    robot_number = int(key)
+                    if robot_number > len(paths):
+                        print(
+                            f"No mBot #{robot_number}; detected {len(paths)}.",
+                            flush=True,
+                        )
+                        continue
+                    target = robot_number
+                    command = (200, 200)
+                    print(
+                        f"Testing mBot #{robot_number} at "
+                        f"{paths[robot_number - 1]!r}.",
+                        flush=True,
+                    )
                 elif key == "\x1b":
                     break
                 else:
                     continue
 
                 if debug:
-                    print(f"selected command={command}", flush=True)
-                move(paths, ALL_ROBOTS, command[0], command[1], debug)
+                    print(
+                        f"selected target={target!r}, command={command}",
+                        flush=True,
+                    )
+                move(paths, target, command[0], command[1], debug)
 
             time.sleep(0.05)
     finally:
