@@ -55,23 +55,28 @@ needed:
 python mBot\python\sshCheck.py ubuntu@caterpillar.local
 ```
 
-## Straight-line mBot stop-and-return followed by tank movement
+## mBot green-light/red-light game
 
-Connect exactly three mBot USB dongles to the Windows PC and run:
+Connect any number of mBot USB dongles to the Windows PC and run:
 
 ```powershell
+pip install pygame
 python mBot\python\main.py
 ```
 
-`main.py` includes its own SSH connection and tank-node startup logic, so it
-does not depend on `sshConnect.py`. Once the tank's `/cmd_vel` topic is
-available, all mBots drive straight forward at a fixed speed for a randomly
-selected 5-10 seconds. Then two stop while one randomly selected mBot continues
-straight for another random 5-10 seconds. That mBot reverses for the same
-duration as an approximate return to its starting point; without position
-sensors, wheel slip can make the return imprecise. After all mBots stop, the
-program publishes a forward command to `/cmd_vel` so the tank moves at 50%
-command speed for two seconds, then publishes a zero command to stop it. Press
-Ctrl+C to stop the mBots and close the SSH connection. OpenSSH may prompt for
-the remote account password. Remote ROS and SSH diagnostics are displayed
-with a `[remote]` prefix.
+At startup, one mBot is randomly selected for exclusive Xbox control, and its
+ID is printed in the console. The selection stays fixed for the whole game;
+LB/RB do not switch robots. The game waits for the Xbox controller to connect
+before starting. The manually controlled mBot does not participate in the
+automatic game movement; all other connected mBots do.
+
+Each round, all game mBots drive forward for four seconds. Forty percent of
+them, rounded to the nearest whole robot, continue forward for 0.8 seconds
+after the red light; for example, 2 of 5 mBots. One is randomly selected as
+the cheater and stays stopped in place for subsequent rounds. The other
+continuing mBots reverse for 4.5 seconds to return toward their starting
+positions. The next round begins after the cheater has been stopped and the
+non-cheaters have returned. The default game lasts two rounds; choose a
+different positive number with `--rounds`, for example
+`python mBot\python\main.py --rounds 1`. Without position sensors, wheel slip
+can make returns imprecise. Press Ctrl+C to stop all mBots.

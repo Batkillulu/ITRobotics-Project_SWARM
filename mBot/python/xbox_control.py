@@ -10,9 +10,9 @@ Controls
     Left stick Y ........ forward / backward
     Left stick X ........ turn          (set AXIS_TURN = 2 to use the right stick)
     Right trigger (RT) .. boost (max speed goes from SPEED_NORMAL to SPEED_BOOST)
-    LB / RB ............. previous / next target (all -> mBot#0 -> mBot#1 ...)
+    mBot target .......... selected once at startup; cannot be switched
     B or Start .......... emergency stop
-    Ctrl+C .............. quit (stops every mBot first)
+    Ctrl+C .............. quit (stops the selected mBot)
 """
 
 import argparse
@@ -20,6 +20,7 @@ import contextlib
 import io
 import math
 import os
+import random
 import sys
 import time
 
@@ -36,7 +37,7 @@ from sendCommandTomBot import _motor_command
 AXIS_FORWARD = 1      # left stick Y (up = negative)
 AXIS_TURN = 0         # left stick X (use 2 for right stick X)
 AXIS_RT = 5           # right trigger: -1 released ... +1 fully pressed (SDL2)
-BTN_B, BTN_LB, BTN_RB, BTN_START = 1, 4, 5, 7
+BTN_B, BTN_START = 1, 7
 
 DEADZONE = 0.15
 SPEED_NORMAL = 140    # max wheel speed without boost (0-250)
@@ -51,9 +52,6 @@ TURN_GAIN = 0.7       # 0-1: how strongly the X axis steers (lower = wider, gent
 MOTOR_MIN = 60        # lowest wheel speed that really moves the mBot (below it the motors stall)
 RAMP = 3.0            # acceleration: full-scale change per second (3.0 = 0 -> max in ~0.33 s)
 # ----------------------------------------------------------------------------
-
-ALL = "all"
-
 
 def apply_deadzone(value):
     """Zero inside the deadzone, then rescale so the output still reaches +-1."""
@@ -94,20 +92,14 @@ def to_speed(value, limit):
 
 
 def send(handler, target, left, right):
-    """Send one motor command to one mBot (index) or to all of them."""
+    """Send one motor command to one mBot (zero-based HID index)."""
     payload = _motor_command(left, right)
-    indexes = range(handler.mBots_nb) if target == ALL else (target,)
-    for index in indexes:
-        try:
-            # sendData prints a line per call; silence it to keep the console readable.
-            with contextlib.redirect_stdout(io.StringIO()):
-                handler.sendData(index, payload)
-        except Exception as error:  # keep driving the other robots
-            print("[WARN] mBot#%s: %s" % (index, error))
-
-
-def stop_all(handler):
-    send(handler, ALL, 0, 0)
+    try:
+        # sendData prints a line per call; silence it to keep the console readable.
+        with contextlib.redirect_stdout(io.StringIO()):
+            handler.sendData(target, payload)
+    except Exception as error:
+        print("[WARN] mBot#%s: %s" % (target + 1, error))
 
 
 def open_joystick(device_index=0):
@@ -121,8 +113,100 @@ def open_joystick(device_index=0):
     return joystick
 
 
-def describe(target):
-    return "all mBots" if target == ALL else "mBot#%s" % target
+class XboxRobotController:
+    """Poll an Xbox controller and send its drive commands to one fixed mBot."""
+
+    def __init__(self, handler, target, debug=False):
+        if not 0 <= target < handler.mBots_nb:
+            raise ValueError("Xbox target is not a connected mBot.")
+
+        pygame.init()
+        pygame.joystick.init()
+        self.handler = handler
+        self.target = target
+        self.debug = debug
+        self.joystick = open_joystick()
+        if self.joystick is None:
+            print("[INFO] Waiting for the controller (press the Xbox button)...")
+        self.last_command = (0, 0)
+        self.last_sent_at = 0.0
+        self.wheels = [0.0, 0.0]
+        self.last_loop = time.monotonic()
+        print(
+            "[INFO] Xbox controls mBot#%s. LB/RB will not switch robots."
+            % (target + 1)
+        )
+
+    def update(self):
+        force_stop = False
+        for event in pygame.event.get():
+            if event.type == pygame.JOYDEVICEADDED:
+                if self.joystick is None:
+                    self.joystick = open_joystick(event.device_index)
+            elif event.type == pygame.JOYDEVICEREMOVED:
+                if (
+                    self.joystick is not None
+                    and event.instance_id == self.joystick.get_instance_id()
+                ):
+                    print("[WARN] Controller disconnected -> stop")
+                    self.joystick = None
+                    force_stop = True
+            elif event.type == pygame.JOYBUTTONDOWN:
+                if event.button in (BTN_B, BTN_START):
+                    force_stop = True
+
+        now = time.monotonic()
+        dt = now - self.last_loop
+        self.last_loop = now
+
+        command = (0, 0)
+        if self.joystick is not None and not force_stop:
+            forward = shape(
+                -apply_deadzone(self.joystick.get_axis(AXIS_FORWARD))
+            )
+            turn = shape(
+                apply_deadzone(self.joystick.get_axis(AXIS_TURN))
+            )
+            boost = 0.0
+            if self.joystick.get_numaxes() > AXIS_RT:
+                boost = max(
+                    0.0,
+                    min(1.0, (self.joystick.get_axis(AXIS_RT) + 1.0) / 2.0),
+                )
+            limit = SPEED_NORMAL + (SPEED_BOOST - SPEED_NORMAL) * boost
+            want_left, want_right = mix(forward, turn)
+            step = RAMP * dt
+            self.wheels[0] = approach(self.wheels[0], want_left, step)
+            self.wheels[1] = approach(self.wheels[1], want_right, step)
+            command = (
+                to_speed(self.wheels[0], limit),
+                to_speed(self.wheels[1], limit),
+            )
+            if self.debug:
+                axes = [
+                    round(self.joystick.get_axis(i), 2)
+                    for i in range(self.joystick.get_numaxes())
+                ]
+                print("axes=%s -> cmd=%s   " % (axes, command), end="\r")
+        else:
+            self.wheels[0] = self.wheels[1] = 0.0
+
+        if force_stop:
+            send(self.handler, self.target, 0, 0)
+            self.last_command, self.last_sent_at = (0, 0), now
+        elif now - self.last_sent_at >= SEND_PERIOD and (
+            command != self.last_command or now - self.last_sent_at >= KEEPALIVE
+        ):
+            send(self.handler, self.target, *command)
+            self.last_command, self.last_sent_at = command, now
+
+    def close(self):
+        try:
+            send(self.handler, self.target, 0, 0)
+        finally:
+            if self.joystick is not None:
+                self.joystick.quit()
+            pygame.quit()
 
 
 def main(argv=None):
@@ -130,92 +214,26 @@ def main(argv=None):
     parser.add_argument("--debug", action="store_true", help="print raw axes/buttons")
     args = parser.parse_args(argv)
 
-    pygame.init()
-    pygame.joystick.init()
-
     handler = HIDCommunicationHandler()
     if handler.mBots_nb == 0:
         handler.closeHIDConnection()
         raise RuntimeError("No mBot HID dongle found (VID 0x0416, PID 0xFFFF).")
 
-    joystick = open_joystick()
-    if joystick is None:
-        print("[INFO] Waiting for the controller (press the Xbox button)...")
-
-    targets = [ALL] + list(range(handler.mBots_nb))
-    target_pos = 0
-    last_command = (0, 0)
-    last_sent_at = 0.0
-    wheels = [0.0, 0.0]   # smoothed wheel values in [-1, 1]
-    last_loop = time.monotonic()
-    print("[INFO] Target: %s. Ctrl+C to quit." % describe(ALL))
-
+    controller = None
+    target = random.randrange(handler.mBots_nb)
     try:
-        stop_all(handler)
+        controller = XboxRobotController(handler, target, args.debug)
         while True:
-            force_stop = False
-            for event in pygame.event.get():
-                if event.type == pygame.JOYDEVICEADDED:
-                    if joystick is None:
-                        joystick = open_joystick(event.device_index)
-                elif event.type == pygame.JOYDEVICEREMOVED:
-                    if joystick is not None and event.instance_id == joystick.get_instance_id():
-                        print("[WARN] Controller disconnected -> stop")
-                        joystick = None
-                        force_stop = True
-                elif event.type == pygame.JOYBUTTONDOWN:
-                    if event.button in (BTN_B, BTN_START):
-                        force_stop = True
-                    elif event.button in (BTN_LB, BTN_RB):
-                        step = 1 if event.button == BTN_RB else -1
-                        send(handler, targets[target_pos], 0, 0)  # stop the old target
-                        target_pos = (target_pos + step) % len(targets)
-                        last_command = (0, 0)
-                        wheels[0] = wheels[1] = 0.0
-                        print("[INFO] Target: %s" % describe(targets[target_pos]))
-
-            now = time.monotonic()
-            dt = now - last_loop
-            last_loop = now
-
-            command = (0, 0)
-            if joystick is not None and not force_stop:
-                forward = shape(-apply_deadzone(joystick.get_axis(AXIS_FORWARD)))
-                turn = shape(apply_deadzone(joystick.get_axis(AXIS_TURN)))
-                boost = 0.0
-                if joystick.get_numaxes() > AXIS_RT:
-                    boost = max(0.0, min(1.0, (joystick.get_axis(AXIS_RT) + 1.0) / 2.0))
-                limit = SPEED_NORMAL + (SPEED_BOOST - SPEED_NORMAL) * boost
-                want_left, want_right = mix(forward, turn)
-                step = RAMP * dt
-                wheels[0] = approach(wheels[0], want_left, step)
-                wheels[1] = approach(wheels[1], want_right, step)
-                command = (to_speed(wheels[0], limit), to_speed(wheels[1], limit))
-                if args.debug:
-                    axes = [round(joystick.get_axis(i), 2) for i in range(joystick.get_numaxes())]
-                    print("axes=%s -> cmd=%s   " % (axes, command), end="\r")
-            else:
-                wheels[0] = wheels[1] = 0.0  # stop / no controller: no ramp, stop at once
-
-            target = targets[target_pos]
-            if force_stop:
-                send(handler, ALL, 0, 0)
-                last_command, last_sent_at = (0, 0), now
-            elif now - last_sent_at >= SEND_PERIOD and (
-                command != last_command or now - last_sent_at >= KEEPALIVE
-            ):
-                send(handler, target, *command)
-                last_command, last_sent_at = command, now
-
+            controller.update()
             time.sleep(LOOP_PERIOD)
     except KeyboardInterrupt:
-        print("\n[INFO] Stopping all mBots.")
+        print("\n[INFO] Stopping the controlled mBot.")
     finally:
         try:
-            stop_all(handler)
+            if controller is not None:
+                controller.close()
         finally:
             handler.closeHIDConnection()
-            pygame.quit()
     return 0
 
 
