@@ -28,6 +28,7 @@ setup(
     entry_points={
         'console_scripts': [
             'motor_sub = tankpkg.motor_sub:main',
+            'aruco_detect = tankpkg.aruco_detect:main',
         ],
     },
 )
