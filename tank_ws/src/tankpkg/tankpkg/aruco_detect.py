@@ -84,6 +84,18 @@ class ArucoDetector:
         self.K = np.array(camera_matrix, dtype=np.float64).reshape(3, 3)
         self.D = np.array(distortion, dtype=np.float64) if len(distortion) else np.zeros(5)
 
+    def set_marker_size(self, marker_size):
+        marker_size = float(marker_size)
+        if marker_size <= 0:
+            raise ValueError('marker_size must be greater than zero')
+        self.marker_size = marker_size
+        half_size = marker_size / 2.0
+        self.obj_points = np.array(
+            [[-half_size, half_size, 0], [half_size, half_size, 0],
+             [half_size, -half_size, 0], [-half_size, -half_size, 0]],
+            dtype=np.float32,
+        )
+
     def process(self, frame):
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         if self.detector is not None:
@@ -151,7 +163,10 @@ class ArucoPublisher(Node):
     def __init__(self, args):
         super().__init__('aruco_detect')
         self.args = args
-        self.detector = ArucoDetector(args.dict, args.size)
+        self.declare_parameter('marker_size', float(args.size))
+        marker_size = float(self.get_parameter('marker_size').value)
+        self.detector = ArucoDetector(args.dict, marker_size)
+        self.add_on_set_parameters_callback(self.marker_size_parameter_callback)
         self.bridge = CvBridge()
         self.quit = False
         self.got_info = False
@@ -245,6 +260,24 @@ class ArucoPublisher(Node):
         if self.cap is not None:
             self.cap.release()
         super().destroy_node()
+
+    def marker_size_parameter_callback(self, params):
+        from rcl_interfaces.msg import SetParametersResult
+
+        for param in params:
+            if param.name != 'marker_size':
+                continue
+            marker_size = float(param.value)
+            if marker_size <= 0:
+                return SetParametersResult(
+                    successful=False,
+                    reason='marker_size must be greater than zero',
+                )
+            self.detector.set_marker_size(marker_size)
+            self.get_logger().info(
+                f'Updated marker_size to {marker_size:.3f} m'
+            )
+        return SetParametersResult(successful=True)
 
 
 def main(args=None):

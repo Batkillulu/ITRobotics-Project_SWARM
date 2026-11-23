@@ -13,6 +13,7 @@ def generate_launch_description():
     ros_domain_id = LaunchConfiguration('ros_domain_id')
     aruco_image_topic = LaunchConfiguration('aruco_image_topic')
     aruco_info_topic = LaunchConfiguration('aruco_info_topic')
+    aruco_marker_size = LaunchConfiguration('aruco_marker_size')
 
     motor_sub_node = Node(
         package='tankpkg',
@@ -24,11 +25,8 @@ def generate_launch_description():
         package='tankpkg',
         executable='aruco_detect',
         name='aruco_detect',
-        arguments=[
-            '--image-topic', aruco_image_topic,
-            '--info-topic', aruco_info_topic,
-            '--no-window',
-        ],
+        arguments=['--no-window'],
+        parameters=[{'marker_size': aruco_marker_size}],
         output='screen'
     )
     print("Launching OpenNI2 camera node with depth registration disabled.")
@@ -60,6 +58,11 @@ def generate_launch_description():
             'aruco_info_topic',
             default_value='/camera/rgb/camera_info',
             description='Camera calibration topic consumed by the ArUco detector',
+        ),
+        DeclareLaunchArgument(
+            'aruco_marker_size',
+            default_value='0.05',
+            description='ArUco marker black-square size in metres',
         ),
         SetEnvironmentVariable(name='ROS_DOMAIN_ID', value=ros_domain_id),
         camera_launch,
