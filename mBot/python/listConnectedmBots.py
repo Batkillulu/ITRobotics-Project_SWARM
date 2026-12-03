@@ -1,5 +1,6 @@
 import sys, getopt
-import hid
+
+from hid_loader import hid
 
 # mBot HID dongle
 vendor_id = 0x0416 #1046
