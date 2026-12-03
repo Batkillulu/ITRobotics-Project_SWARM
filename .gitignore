@@ -67,3 +67,13 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+
+# External company repository
+/ydlidar_ws/src/ydlidar_ros2_driver/
+
+# ROS 2 generated files
+**/build/
+**/install/
+**/log/
+**/__pycache__/
+*.pyc

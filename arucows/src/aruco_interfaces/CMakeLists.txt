@@ -2,14 +2,15 @@ cmake_minimum_required(VERSION 3.8)
 project(aruco_interfaces)
 
 find_package(ament_cmake REQUIRED)
-find_package(geometry_msgs REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(geometry_msgs REQUIRED)
 
+# Generate C++ and Python code for our .msg files
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/ArucoMarker.msg"
   "msg/ArucoMarkerArray.msg"
-  DEPENDENCIES geometry_msgs std_msgs
+  DEPENDENCIES std_msgs geometry_msgs
 )
 
 ament_export_dependencies(rosidl_default_runtime)
